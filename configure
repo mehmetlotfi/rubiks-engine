@@ -1,0 +1,379 @@
+#!/bin/sh
+#
+#  rubiks-engine - A standalone Rubik’s Cube solving engine that provides a simple API for external applications to solve 3×3×3 cubes.
+#
+#  Copyright (C) 2026  Mehmet Lotfi
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#
+
+
+PROGRAM=$(sed -n 's/^#define PROGRAM_NAME[[:space:]]*"\([^"]*\)".*/\1/p' include/version.h 2>/dev/null)
+if [ -z "$PROGRAM" ]; then
+    echo "configure: cannot read PROGRAM_NAME from include/version.h (run it from the project directory)" >&2
+    exit 1
+fi
+
+ENV_PREFIX=${PREFIX:-}
+
+MAIN_SOURCE="main"
+LIB_SOURCES="cli endpoint manpage pager strbuf http http_server json params
+             api api_common api_info api_cube api_solve jobs tablestore
+             pdb optimal twophase symmetry solve tables coord cubie facelet moves
+             search_ctl threadpool signal_handler lbl"
+
+QUICK_TESTS="test_core test_tables test_twophase test_json test_jobs"
+SLOW_TESTS="test_pdb test_optimal test_exhaustive"
+
+PREFIX=/usr/local
+DEBUG=no
+
+for arg in "$@"; do
+    case "$arg" in
+        --prefix=*) PREFIX=${arg#--prefix=} ;;
+        --debug)    DEBUG=yes ;;
+        -h|--help)
+            sed -n '3,8p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *)
+            echo "configure: unknown option '$arg' (try --help)" >&2
+            exit 1 ;;
+    esac
+done
+
+say()  { printf '%s\n' "$*"; }
+item() { printf 'checking %-34s ' "$1..."; }
+ok()   { say "ok${1:+ ($1)}"; }
+fail() { say "MISSING"; }
+
+TMP=$(mktemp -d 2>/dev/null || mktemp -d -t rubiks) || { echo "cannot create a temp dir"; exit 1; }
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+try_build() {
+    printf '%s\n' "$1" > "$TMP/t.c"
+    $CC $2 "$TMP/t.c" -o "$TMP/t.out" $3 >/dev/null 2>&1
+}
+
+MISSING_PKGS=""
+need() { MISSING_PKGS="$MISSING_PKGS $1"; }
+
+say "Configuring $PROGRAM"
+say ""
+
+item "for a C compiler"
+CC_FOUND=""
+if [ -n "$CC" ] && command -v "$CC" >/dev/null 2>&1; then
+    CC_FOUND=$CC
+else
+    for c in cc gcc clang; do
+        if command -v $c >/dev/null 2>&1; then CC_FOUND=$c; break; fi
+    done
+fi
+if [ -n "$CC_FOUND" ]; then CC=$CC_FOUND; ok "$CC"; else CC=cc; fail; need compiler; fi
+
+if [ "$DEBUG" = yes ]; then OPT="-O0 -g"; else OPT="-O2"; fi
+BASE_CFLAGS="-std=c11 $OPT -Wall -Wextra -pthread -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE"
+case "$(uname -s)" in NetBSD) BASE_CFLAGS="$BASE_CFLAGS -D_NETBSD_SOURCE" ;; esac
+LIBS=""
+
+PLATFORM_TEST='
+#include <getopt.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <poll.h>
+#include <time.h>
+#include <netdb.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+int main(void) {
+    struct ifaddrs *ifs = 0; struct pollfd p = {0}; sigset_t s; atomic_int a;
+    struct timespec ts; struct option o[1] = {{0,0,0,0}};
+    pthread_t t = pthread_self();
+    (void)getifaddrs(&ifs); (void)poll(&p, 0, 0); (void)getaddrinfo(0, 0, 0, 0);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    sigemptyset(&s); atomic_init(&a, 0); (void)t; (void)o;
+    return (int)ts.tv_sec < 0 ? 1 : 0;
+}'
+
+if [ -n "$CC_FOUND" ]; then
+    item "C11, threads, sockets, getopt_long"
+    if try_build "$PLATFORM_TEST" "$BASE_CFLAGS" ""; then
+        ok
+    elif try_build "$PLATFORM_TEST" "$BASE_CFLAGS" "-lrt"; then
+        LIBS="-lrt"; ok "needs -lrt"
+    else
+        fail
+        echo "  The compiler '$CC' cannot build a C11 program that uses threads and sockets."
+        echo "  Try a newer compiler, e.g.:  CC=gcc ./configure   or   CC=clang ./configure"
+        rm -f Makefile
+        exit 1
+    fi
+fi
+
+item "for make"
+MAKE_NAME=""
+for m in make gmake bmake; do
+    if command -v $m >/dev/null 2>&1; then MAKE_NAME=$m; break; fi
+done
+if [ -n "$MAKE_NAME" ]; then ok "$MAKE_NAME"; else fail; need make; fi
+
+item "for less (optional)"
+if command -v less >/dev/null 2>&1; then
+    ok
+else
+    say "not found - '--help' will print the manual directly"
+fi
+
+detect_pkg_manager() {
+    case "$ENV_PREFIX" in *com.termux*) echo termux; return ;; esac
+    [ -d /data/data/com.termux/files/usr ] && { echo termux; return; }
+    case "$(uname -s)" in
+        FreeBSD|DragonFly) command -v pkg >/dev/null 2>&1 && { echo pkg; return; } ;;
+        OpenBSD)           command -v pkg_add >/dev/null 2>&1 && { echo pkg_add; return; } ;;
+        NetBSD)
+            command -v pkgin >/dev/null 2>&1 && { echo pkgin; return; }
+            command -v pkg_add >/dev/null 2>&1 && { echo pkg_add; return; } ;;
+    esac
+    for pm in apt-get dnf yum zypper pacman apk xbps-install emerge brew; do
+        command -v $pm >/dev/null 2>&1 && { echo $pm; return; }
+    done
+    echo unknown
+}
+
+package_names() {
+    case "$1:$2" in
+        apt-get:compiler)  echo "build-essential" ;;
+        apt-get:make)      echo "make" ;;
+        dnf:compiler|yum:compiler)   echo "gcc" ;;
+        dnf:make|yum:make)           echo "make" ;;
+        zypper:compiler)   echo "gcc" ;;
+        zypper:make)       echo "make" ;;
+        pacman:compiler)   echo "base-devel" ;;
+        pacman:make)       echo "make" ;;
+        apk:compiler)      echo "build-base" ;;
+        apk:make)          echo "make" ;;
+        xbps-install:compiler)  echo "base-devel" ;;
+        xbps-install:make)      echo "make" ;;
+        emerge:compiler)   echo "sys-devel/gcc" ;;
+        emerge:make)       echo "sys-devel/make" ;;
+        pkg:compiler)      echo "gcc" ;;
+        pkg:make)          echo "gmake" ;;
+        pkg_add:compiler)  echo "gcc" ;;
+        pkg_add:make)      echo "gmake" ;;
+        pkgin:compiler)    echo "gcc13" ;;
+        pkgin:make)        echo "gmake" ;;
+        termux:compiler)   echo "clang" ;;
+        termux:make)       echo "make" ;;
+        brew:compiler)     echo "gcc" ;;
+        brew:make)         echo "make" ;;
+        *)                 echo "" ;;
+    esac
+}
+
+installer_command() {
+    case "$1" in
+        apt-get)      echo "apt-get install -y" ;;
+        dnf)          echo "dnf install -y" ;;
+        yum)          echo "yum install -y" ;;
+        zypper)       echo "zypper install -y" ;;
+        pacman)       echo "pacman -S --needed" ;;
+        apk)          echo "apk add" ;;
+        xbps-install) echo "xbps-install -S" ;;
+        emerge)       echo "emerge --ask" ;;
+        pkg)          echo "pkg install -y" ;;
+        pkg_add)      echo "pkg_add" ;;
+        pkgin)        echo "pkgin install" ;;
+        termux)       echo "pkg install -y" ;;
+        brew)         echo "brew install" ;;
+    esac
+}
+
+print_install_advice() {
+    pm=$(detect_pkg_manager)
+    names=""
+    for what in $MISSING_PKGS; do
+        names="$names $(package_names "$pm" "$what")"
+    done
+
+    say ""
+    say "================================================================"
+    say " Some requirements are missing:$MISSING_PKGS"
+    say "================================================================"
+    say ""
+    if [ "$pm" = unknown ]; then
+        say "I could not recognise your package manager. Please install:"
+        say "  - a C compiler (gcc or clang)"
+        say "  - make"
+    else
+        sudo_cmd=""
+        if [ "$(id -u)" != 0 ] && [ "$pm" != termux ] && [ "$pm" != brew ]; then
+            if command -v doas >/dev/null 2>&1; then sudo_cmd="doas "
+            elif command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo "
+            else sudo_cmd="(as root) "; fi
+        fi
+        say "Detected package manager: $pm"
+        say "Install them with:"
+        say ""
+        say "    ${sudo_cmd}$(installer_command "$pm")$names"
+        if [ "$pm" = pkg ] || [ "$pm" = pkg_add ] || [ "$pm" = pkgin ]; then
+            say ""
+            say "(On the BSDs the base system already provides a compiler and make;"
+            say " the extra packages above are only needed if a check says MISSING.)"
+        fi
+    fi
+    say ""
+    say "After installing, run ./configure again. No Makefile was written."
+}
+
+if [ -n "$MISSING_PKGS" ]; then
+    rm -f Makefile
+    print_install_advice
+    exit 1
+fi
+
+ALL_CFLAGS="$BASE_CFLAGS -Iinclude $CFLAGS"
+
+
+emit_object_rule() {
+    deps=$($CC $ALL_CFLAGS -MM -MT "$2" "$1" 2>/dev/null) || deps="$2: $1"
+    printf '%s\n' "$deps"
+    printf '\t@mkdir -p build\n'
+    printf '\t$(CC) $(CFLAGS) -c %s -o %s\n\n' "$1" "$2"
+}
+
+emit_test_rule() {
+    name=$1
+    out="build/tests/$name"
+    deps=$($CC $ALL_CFLAGS -MM -MT "$out" "tests/$name.c" 2>/dev/null) || deps="$out: tests/$name.c"
+    printf '%s\n' "$deps"
+    printf '%s: $(LIB_OBJS)\n' "$out"
+    printf '\t@mkdir -p build/tests\n'
+    printf '\t$(CC) $(CFLAGS) tests/%s.c $(LIB_OBJS) -o %s $(LDFLAGS) $(LIBS)\n\n' "$name" "$out"
+}
+
+write_makefile() {
+    LIB_OBJS=""
+    for s in $LIB_SOURCES; do LIB_OBJS="$LIB_OBJS build/$s.o"; done
+
+    HAVE_TESTS=no
+    [ -d tests ] && HAVE_TESTS=yes
+    QUICK_BINS=""
+    SLOW_BINS=""
+    if [ "$HAVE_TESTS" = yes ]; then
+        for t in $QUICK_TESTS; do QUICK_BINS="$QUICK_BINS build/tests/$t"; done
+        for t in $SLOW_TESTS; do SLOW_BINS="$SLOW_BINS build/tests/$t"; done
+    fi
+
+    {
+    cat <<EOF
+#!/bin/sh
+#
+#  $PROGRAM - A standalone Rubik’s Cube solving engine that provides a simple API for external applications to solve 3×3×3 cubes.
+#
+#  Copyright (C) 2026  Mehmet Lotfi
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+CC      = $CC
+CFLAGS  = $ALL_CFLAGS
+LDFLAGS = -pthread
+LIBS    = $LIBS
+PREFIX  = $PREFIX
+TARGET  = $PROGRAM
+
+LIB_OBJS =$LIB_OBJS
+OBJS     = build/$MAIN_SOURCE.o \$(LIB_OBJS)
+
+all: \$(TARGET)
+
+\$(TARGET): \$(OBJS)
+EOF
+    printf '\t$(CC) $(OBJS) -o $(TARGET) $(LDFLAGS) $(LIBS)\n\n'
+
+    emit_object_rule "src/$MAIN_SOURCE.c" "build/$MAIN_SOURCE.o"
+    for s in $LIB_SOURCES; do
+        emit_object_rule "src/$s.c" "build/$s.o"
+    done
+
+    if [ "$HAVE_TESTS" = yes ]; then
+        for t in $QUICK_TESTS $SLOW_TESTS; do
+            emit_test_rule "$t"
+        done
+
+        echo "QUICK_BINS =$QUICK_BINS"
+        echo "SLOW_BINS  =$SLOW_BINS"
+        echo ""
+        echo "check: \$(QUICK_BINS)"
+        for t in $QUICK_TESTS; do
+            printf '\t./build/tests/%s\n' "$t"
+        done
+        echo ""
+        echo "check-full: check \$(SLOW_BINS)"
+        for t in $SLOW_TESTS; do
+            case "$t" in
+                test_pdb|test_optimal) printf '\t./build/tests/%s build/tests/pdb-cache\n' "$t" ;;
+                test_exhaustive) printf '\t./build/tests/%s 5\n' "$t" ;;
+                *) printf '\t./build/tests/%s\n' "$t" ;;
+            esac
+        done
+        echo ""
+        echo ".PHONY: check check-full"
+        echo ""
+    fi
+
+    cat <<'EOF'
+clean:
+	rm -rf build $(TARGET)
+
+distclean: clean
+	rm -f Makefile
+
+install: $(TARGET)
+	mkdir -p $(DESTDIR)$(PREFIX)/bin
+	cp $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+
+.PHONY: all clean distclean install uninstall
+EOF
+    } > Makefile
+}
+
+write_makefile
+
+say ""
+say "All requirements found. Makefile written."
+say "  compiler : $CC"
+say "  build    : $( [ "$DEBUG" = yes ] && echo 'debug (-O0 -g)' || echo 'release (-O2)' )"
+say "  install  : $PREFIX/bin"
+say ""
+say "Now run:   $MAKE_NAME        (then ./$PROGRAM --help)"
